@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Погодный кликер</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-icon">☂</span>
+    <span class="brand-text">Погодный кликер</span>
+    <span class="version" id="version"></span>
+  </div>
+  <div class="topbar-right">
+    <span class="pill" id="statusPill">Загрузка…</span>
+    <a class="btn btn--ghost btn--sm" href="/logout">Выйти</a>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="banner hidden" id="banner"></div>
+
+  <section class="grid grid--two">
+    <article class="card">
+      <div class="card-head">
+        <h2>Статистика</h2>
+      </div>
+      <div class="stat-grid">
+        <div class="stat stat--accent">
+          <div class="stat-value" id="statSuccess">0</div>
+          <div class="stat-label">успешных нажатий</div>
+        </div>
+        <div class="stat">
+          <div class="stat-value" id="statRuns">0</div>
+          <div class="stat-label">всего проверок</div>
+        </div>
+        <div class="stat">
+          <div class="stat-value" id="statNoPoll">0</div>
+          <div class="stat-label">опрос не найден</div>
+        </div>
+        <div class="stat">
+          <div class="stat-value" id="statErrors">0</div>
+          <div class="stat-label">ошибок / капч</div>
+        </div>
+      </div>
+      <dl class="kv">
+        <div><dt>Последний успех</dt><dd id="lastSuccess">—</dd></div>
+        <div><dt>Последняя проверка</dt><dd id="lastRun">—</dd></div>
+        <div><dt>Последний результат</dt><dd id="lastResult">—</dd></div>
+      </dl>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Расписание</h2>
+        <span class="muted" id="scheduleState">—</span>
+      </div>
+      <div class="next-run">
+        <div class="next-run-time" id="nextRunTime">—</div>
+        <div class="next-run-hint" id="nextRunHint">Следующая проверка</div>
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary" id="runNow">Проверить сейчас</button>
+        <button class="btn" id="loginBtn">Войти в Яндекс</button>
+      </div>
+      <p class="hint">
+        Интервал по умолчанию — 8 часов, с небольшим случайным разбросом.
+        Если опрос уже пройден, сервис просто отметит «опрос не найден» и не будет
+        считать это ошибкой.
+      </p>
+    </article>
+  </section>
+
+  <section class="grid grid--two">
+    <article class="card">
+      <div class="card-head">
+        <h2>Настройки</h2>
+      </div>
+      <form id="settingsForm" class="form">
+        <label class="switch">
+          <input type="checkbox" id="setEnabled">
+          <span class="switch-track"></span>
+          <span>Автоматические проверки включены</span>
+        </label>
+
+        <div class="field-grid">
+          <div class="field">
+            <label for="setInterval">Интервал, часов</label>
+            <input type="number" id="setInterval" min="0.25" max="168" step="0.25" required>
+            <span class="field-hint">8 часов — значение по умолчанию</span>
+          </div>
+          <div class="field">
+            <label for="setJitter">Разброс, минут</label>
+            <input type="number" id="setJitter" min="0" max="180" step="1" required>
+            <span class="field-hint">± случайная задержка</span>
+          </div>
+          <div class="field">
+            <label for="setCity">Город (слаг)</label>
+            <input type="text" id="setCity" placeholder="kirov" maxlength="64">
+            <span class="field-hint">из адреса yandex.ru/pogoda/<b>kirov</b></span>
+          </div>
+          <div class="field">
+            <label for="setTimezone">Часовой пояс</label>
+            <select id="setTimezone"></select>
+            <span class="field-hint">часовой пояс браузера внутри сервиса</span>
+          </div>
+          <div class="field">
+            <label for="setTimeout">Таймаут загрузки, сек</label>
+            <input type="number" id="setTimeout" min="15" max="180" step="5" required>
+          </div>
+          <div class="field field--inline">
+            <label class="switch">
+              <input type="checkbox" id="setScreenshots">
+              <span class="switch-track"></span>
+              <span>Скриншот последней проверки</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn--primary" id="saveSettings">Сохранить</button>
+          <span class="muted" id="saveHint"></span>
+        </div>
+      </form>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h2>Аккаунт Яндекса</h2>
+        <span class="dot" id="sessionDot"></span>
+      </div>
+
+      <dl class="kv">
+        <div><dt>Статус</dt><dd id="sessionState">—</dd></div>
+        <div><dt>Cookie в сессии</dt><dd id="sessionCookies">—</dd></div>
+        <div><dt>Сохранено</dt><dd id="sessionSaved">—</dd></div>
+      </dl>
+
+      <div class="actions">
+        <button class="btn btn--primary" id="reloginBtn">Войти в Яндекс</button>
+        <button class="btn btn--danger" id="logoutAccountBtn">Выйти из аккаунта</button>
+      </div>
+
+      <details class="details">
+        <summary>Импортировать cookies вручную</summary>
+        <p class="hint">
+          Экспортируйте cookies для <code>yandex.ru</code> расширением (Cookie-Editor,
+          EditThisCookie) в JSON либо возьмите <code>cookies.txt</code> из браузера.
+          Вставьте содержимое ниже или выберите файл.
+        </p>
+        <textarea id="cookieText" rows="6" placeholder='[{"name":"Session_id", ...}] или cookies.txt'></textarea>
+        <div class="actions">
+          <input type="file" id="cookieFile" accept=".json,.txt,application/json,text/plain">
+          <button class="btn" id="importCookiesBtn">Импортировать</button>
+        </div>
+        <p class="hint" id="cookieHint"></p>
+      </details>
+
+      <div class="screenshot-block hidden" id="screenshotBlock">
+        <div class="card-head card-head--sub">
+          <h3>Последний снимок страницы</h3>
+          <a href="/api/screenshot" target="_blank" rel="noopener" class="link" id="screenshotLink">открыть</a>
+        </div>
+        <a href="/api/screenshot" target="_blank" rel="noopener">
+          <img id="screenshot" alt="Скриншот последней проверки" loading="lazy">
+        </a>
+      </div>
+    </article>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>История проверок</h2>
+      <span class="muted">последние 25</span>
+    </div>
+    <div class="table-wrap">
+      <table class="table">
+        <thead>
+          <tr><th>Время</th><th>Статус</th><th>Длительность</th><th>Сообщение</th></tr>
+        </thead>
+        <tbody id="historyBody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>Лог сервиса</h2>
+      <span class="muted" id="logsUpdated"></span>
+    </div>
+    <pre class="logs" id="logs">—</pre>
+  </section>
+</main>
+
+<div class="modal hidden" id="loginModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Вход в Яндекс</h2>
+    </div>
+    <p class="hint">
+      Откроется удалённый браузер. Войдите в свой аккаунт (пароль, SMS, ключ — как обычно),
+      дождитесь страницы погоды и нажмите «Я вошёл». Сессия сохранится в контейнере.
+    </p>
+    <ol class="steps">
+      <li>Откройте браузер в новой вкладке.</li>
+      <li>Войдите в аккаунт Яндекса.</li>
+      <li>Вернитесь сюда и нажмите «Я вошёл».</li>
+    </ol>
+    <a class="btn btn--primary btn--wide" id="vncLink" href="/vnc/vnc.html?autoconnect=1&resize=remote&path=websockify" target="_blank" rel="noopener">
+      Открыть браузер
+    </a>
+    <div class="actions">
+      <button class="btn btn--primary" id="loginDone">Я вошёл</button>
+      <button class="btn btn--ghost" id="loginCancel">Отмена</button>
+    </div>
+    <p class="hint" id="loginStatus">Браузер закроется автоматически через 20 минут.</p>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
