@@ -190,76 +190,350 @@ Caddy сам получит сертификат Let's Encrypt. Cookie адми�
 
 ### 4. CI/CD: push → сборка → деплой на VPS
 
-В репозитории уже есть `.github/workflows/deploy.yml`. Схема:
+Этот раздел — пошаговая настройка. В репозитории уже лежит готовый workflow
+`.github/workflows/deploy.yml`; менять в нём ничего не нужно, если только вы не
+хотите другой registry, ветку или сборку под ARM.
 
-1. Вы пушите в `master`.
-2. GitHub Actions собирает Docker-образ и публикует его в **GitHub Container
-   Registry**: `ghcr.io/<owner>/<repo>:latest`.
-3. Runner по SSH заходит на VPS, делает `git pull`, `docker compose pull` и
-   перезапускает контейнер.
-4. Деплой считается успешным только после прохождения healthcheck (`--wait`).
+#### Как это работает
 
-Сборка идёт на мощностях GitHub, а не на VPS — серверу не нужно тратить RAM
-и диск на сборку Chromium.
+```
+git push в master
+        │
+        ▼
+GitHub Actions (ubuntu-latest)
+  ├─ собирает Docker-образ
+  ├─ пушит ghcr.io/<owner>/<repo>:latest
+  └─ и :sha-<короткий-хеш>
+        │
+        ▼
+SSH на VPS
+  ├─ git pull --ff-only            (обновить compose и код)
+  ├─ docker compose pull           (скачать готовый образ)
+  ├─ docker compose up -d --no-build --wait
+  └─ docker image prune -f         (удалить старые образы)
+        │
+        ▼
+Контейнер перезапущен, healthcheck пройден
+```
 
-**Однократная подготовка VPS:**
+Что где выполняется:
+
+| Этап | Где | Время |
+| --- | --- | --- |
+| Сборка Chromium и образа | GitHub Actions | 5–10 мин первый раз, 2–4 мин с кэшем |
+| Скачивание образа (~1.5 ГБ) | VPS | зависит от канала |
+| Перезапуск | VPS | 10–30 сек + healthcheck |
+
+Данные (`./data`: cookies, статистика, скриншоты) при деплое не трогаются —
+они лежат в bind-mount и не входят в образ.
+
+#### Что должно быть готово
+
+1. Репозиторий на GitHub, ветка `master` (именно её слушает workflow).
+2. VPS из разделов выше: Docker, Docker Compose, доступ по SSH.
+3. На VPS один раз склонирован репозиторий и создан `.env`.
+4. Доступ к GHCR: публичный пакет **или** PAT с правом `read:packages`.
+
+#### Шаг 1. Запушить репозиторий
+
+Если репозиторий ещё не на GitHub:
 
 ```bash
+cd weather_clicker
+git remote add origin https://github.com/Will157/weather_clicker.git  # если remote нет
+git push -u origin master
+```
+
+GitHub не принимает пароль аккаунта при HTTPS-пуше — нужен PAT или `gh`:
+
+```bash
+gh auth login
+# или переключитесь на SSH:
+git remote set-url origin git@github.com:Will157/weather_clicker.git
+git push -u origin master
+```
+
+После пуша откройте GitHub → **Actions** — должен появиться workflow
+**Deploy to VPS**. Если его нет, проверьте, что `.github/workflows/deploy.yml`
+попал в ветку `master`, а Actions включены в
+**Settings → Actions → General**.
+
+> Workflow слушает ветку `master`. Если у вас `main`, поменяйте
+> `branches: [master]` в `.github/workflows/deploy.yml` на `[main]` или
+> переименуйте ветку.
+
+> Первый пуш запустит workflow сразу. Пока не добавлены секреты (шаг 5),
+> job **Deploy over SSH** упадёт — это нормально. Настройте секреты и
+> перезапустите workflow кнопкой **Run workflow** или пустым коммитом.
+
+#### Шаг 2. Подготовить VPS
+
+```bash
+ssh root@<IP>
+
+# Docker (если ещё не установлен)
+apt update && apt upgrade -y
+curl -fsSL https://get.docker.com | sh
+systemctl enable --now docker
+
+# Репозиторий — один раз
 git clone https://github.com/Will157/weather_clicker.git /opt/weather_clicker
-# для приватного репозитория — SSH-адрес и deploy key:
-# git clone git@github.com:Will157/weather_clicker.git /opt/weather_clicker
 cd /opt/weather_clicker
+
 cp .env.example .env
 nano .env
 ```
 
-В `.env`:
+Минимальный `.env` для CI/CD:
 
-```
+```dotenv
 APP_PORT=8080
-ADMIN_PASSWORD=<надёжный пароль>
+ADMIN_PASSWORD=<надёжный-пароль>
 TZ=Europe/Moscow
 WC_IMAGE=ghcr.io/will157/weather_clicker:latest
 ```
 
-Если пакет в GHCR приватный, один раз логинимся на VPS (токен с правом
-`read:packages`):
+`WC_IMAGE` обязателен: без него `docker compose pull` будет искать локальный
+`weather-clicker:latest`, которого на VPS нет.
+
+Если SSH-пользователь не root, добавьте его в группу `docker` и перелогиньтесь:
 
 ```bash
-echo "<PAT>" | docker login ghcr.io -u Will157 --password-stdin
+usermod -aG docker <user>
+exit
+ssh <user>@<IP>
+docker ps          # должно работать без sudo
 ```
 
-**Секреты GitHub** (Settings → Secrets and variables → Actions → New
-repository secret):
+Пользователь, под которым ходит GitHub Actions, должен иметь право писать в
+каталог репозитория (workflow делает `git pull`). Если клонировали под root,
+а деплой идёт под `ubuntu`:
 
-| Секрет | Обязателен | Значение |
+```bash
+chown -R ubuntu:ubuntu /opt/weather_clicker
+```
+
+> Для приватного репозитория `git pull` на VPS тоже требует доступа:
+> используйте SSH-адрес и deploy key, добавленный в
+> **GitHub → Settings → Deploy keys** (достаточно read-only).
+
+#### Шаг 3. Настроить доступ к GHCR
+
+При первом успешном билде GitHub создаёт пакет `weather_clicker` в GHCR.
+По умолчанию он **приватный**. Есть два варианта.
+
+> Пакет появляется только после первого билда. Если ссылка ниже открывается
+> с 404 — сначала запустите workflow (шаг 6), дождитесь зелёного job
+> **Build and push image**, затем вернитесь сюда. Первый деплой при приватном
+> пакете может упасть на скачивании образа — после настройки доступа
+> перезапустите workflow.
+
+**Вариант А — сделать пакет публичным (проще, без токена).**
+
+1. Откройте пакет:
+   `https://github.com/users/Will157/packages/container/weather_clicker/settings`
+   (для организации — `https://github.com/organizations/<org>/packages/container/weather_clicker/settings`).
+2. Внизу, в **Danger Zone**, нажмите **Change visibility**.
+3. Выберите **Public** и подтвердите.
+
+После этого VPS скачивает образ без авторизации, а `GHCR_TOKEN` не нужен.
+В образе нет ваших cookies и паролей — они лежат только в `./data` на VPS.
+Но если репозиторий приватный и код показывать нельзя — используйте вариант Б.
+
+**Вариант Б — оставить пакет приватным и выдать токен.**
+
+1. Откройте `https://github.com/settings/tokens`.
+2. **Generate new token (classic)**.
+3. Note: `weather-clicker GHCR`; Expiration: например, 90 дней.
+4. Отметьте только scope **`read:packages`**.
+5. **Generate token** и сразу скопируйте — второй раз он не показывается.
+
+Токен можно использовать двумя способами (достаточно любого):
+
+- добавить в GitHub-секрет `GHCR_TOKEN` — тогда workflow логинится на VPS
+  при каждом деплое;
+- один раз выполнить на VPS:
+  ```bash
+  echo "<PAT>" | docker login ghcr.io -u Will157 --password-stdin
+  ```
+  логин сохранится в `~/.docker/config.json`, и `docker compose pull` будет
+  работать без секрета.
+
+Токен истекает — обновите его в секрете или выполните `docker login` заново.
+
+> `GITHUB_TOKEN`, которым workflow пушит образ, **нельзя** переиспользовать на
+> VPS: он существует только внутри запуска Actions.
+
+> PAT должен принадлежать тому же аккаунту, от имени которого запускается
+> workflow (`github.actor`), иначе `docker login` на VPS не сработает. Если
+> нужен отдельный бот-аккаунт — добавьте секрет `GHCR_USER` и передайте его
+> в `envs`/`env` шага деплоя.
+
+#### Шаг 4. Создать SSH-ключ для деплоя
+
+Ключ создаётся **на вашей машине**, публичная часть добавляется на VPS,
+приватная — в секрет GitHub. Это отдельный ключ только для деплоя.
+
+Linux / macOS:
+
+```bash
+ssh-keygen -t ed25519 -C "github-actions-weather" -f ~/.ssh/weather_deploy -N ""
+ssh-copy-id -i ~/.ssh/weather_deploy.pub root@<IP>
+ssh -i ~/.ssh/weather_deploy root@<IP> "echo SSH OK"
+```
+
+Windows PowerShell (аналог `ssh-copy-id`):
+
+```powershell
+ssh-keygen -t ed25519 -C "github-actions-weather" -f $env:USERPROFILE\.ssh\weather_deploy
+type $env:USERPROFILE\.ssh\weather_deploy.pub | ssh root@<IP> "mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+ssh -i $env:USERPROFILE\.ssh\weather_deploy root@<IP> "echo SSH OK"
+```
+
+Скопировать приватный ключ в буфер обмена:
+
+```powershell
+Get-Content $env:USERPROFILE\.ssh\weather_deploy -Raw | Set-Clipboard
+```
+
+Linux / macOS:
+
+```bash
+cat ~/.ssh/weather_deploy
+```
+
+Нужен **весь** текст, включая строки
+`-----BEGIN OPENSSH PRIVATE KEY-----` и `-----END OPENSSH PRIVATE KEY-----`.
+
+Не задавайте пароль на ключ: workflow не передаёт passphrase. Не используйте
+свой личный ключ. При компрометации удалите строку из
+`~/.ssh/authorized_keys` на VPS и создайте новый ключ.
+
+#### Шаг 5. Добавить секреты в GitHub
+
+Репозиторий → **Settings** → **Secrets and variables** → **Actions** →
+**New repository secret**. Для каждого имени из таблицы — отдельный секрет.
+
+| Секрет | Обязателен | Пример | Комментарий |
+| --- | --- | --- | --- |
+| `VPS_HOST` | да | `203.0.113.10` | IP или домен |
+| `VPS_USER` | да | `root` | пользователь SSH |
+| `VPS_SSH_KEY` | да | `-----BEGIN OPENSSH...` | приватный ключ целиком |
+| `VPS_APP_DIR` | да | `/opt/weather_clicker` | путь к клону на VPS |
+| `VPS_PORT` | нет | `2222` | если SSH не на 22 |
+| `GHCR_TOKEN` | нет | `ghp_...` | только для приватного пакета |
+
+После сохранения значения не показываются — их можно только заменить.
+Если ошиблись, удалите секрет и создайте заново.
+
+#### Шаг 6. Первый деплой
+
+Любой из вариантов:
+
+- сделайте пустой коммит и пуш:
+  ```bash
+  git commit --allow-empty -m "Trigger deploy"
+  git push
+  ```
+- или GitHub → **Actions** → **Deploy to VPS** → **Run workflow** → **Run**.
+
+Что смотреть:
+
+1. Job **Build and push image** — зелёный, в логах `exporting to image` и
+   `pushing`.
+2. Job **Deploy over SSH** — зелёный, в логах `Container weather-clicker
+   Started` и успешный healthcheck.
+3. На VPS:
+
+   ```bash
+   cd /opt/weather_clicker
+   docker compose ps
+   curl -fsS http://127.0.0.1:8080/api/health
+   docker compose logs -f --tail=50 weather-clicker
+   ```
+
+4. В браузере: `http://<IP>:8080` (или ваш HTTPS-домен). Пароль — из `.env`.
+
+Первый билд идёт 5–10 минут: скачиваются Chromium и системные библиотеки.
+Последующие сборки используют кэш GitHub Actions и проходят быстрее.
+
+#### Как выкатывать обновления
+
+```bash
+# локально
+git add .
+git commit -m "что изменилось"
+git push
+```
+
+Всё. Workflow сам соберёт и задеплоит. Одновременно выполняется только один
+деплой (`concurrency`), поэтому несколько быстрых пушей не подерутся.
+
+- Ветка: только `master` (или та, что указана в `on.push.branches`).
+- Тег `latest` всегда указывает на последний успешный билд.
+- Тег `sha-<хеш>` остаётся на конкретный коммит — удобно для отката.
+- Старые образы на VPS удаляются (`docker image prune -f`).
+- `./data` не затрагивается: статистика, cookies и настройки сохраняются.
+
+#### Откат на предыдущую версию
+
+1. GitHub → **Actions** → предыдущий успешный запуск
+   **Build and push image** → в логах найдите тег `sha-...` (или посмотрите
+   теги пакета в GHCR).
+2. На VPS скачайте и запустите этот тег, не меняя `.env`:
+
+   ```bash
+   cd /opt/weather_clicker
+   docker pull ghcr.io/will157/weather_clicker:sha-1a2b3c4
+   WC_IMAGE=ghcr.io/will157/weather_clicker:sha-1a2b3c4 \
+     docker compose up -d --no-build --wait
+   ```
+
+3. Чтобы вернуться на актуальную версию, просто выполните:
+
+   ```bash
+   docker compose pull
+   docker compose up -d --no-build --wait
+   ```
+
+   (`WC_IMAGE` из `.env` снова укажет на `:latest`.)
+
+4. Параллельно исправьте проблему в коде и сделайте `git push` — новый деплой
+   перезапишет `latest`.
+
+#### Если что-то не работает
+
+| Симптом | Причина | Решение |
 | --- | --- | --- |
-| `VPS_HOST` | да | IP или домен сервера |
-| `VPS_USER` | да | пользователь SSH (например, `root`) |
-| `VPS_SSH_KEY` | да | приватный ключ ed25519 целиком |
-| `VPS_APP_DIR` | да | путь к репозиторию на VPS, например `/opt/weather_clicker` |
-| `VPS_PORT` | нет | SSH-порт, по умолчанию 22 |
-| `GHCR_TOKEN` | нет | PAT с `read:packages`, если пакет приватный |
+| Workflow не появился в Actions | не запушен `.github/workflows/deploy.yml`, выключены Actions, другая ветка | проверьте ветку и **Settings → Actions → General** |
+| `Permission denied (publickey)` | публичный ключ не в `authorized_keys`, не тот пользователь, права на `.ssh` | проверьте `ssh -i ...`, права `700`/`600` |
+| `cd: ... No such file or directory` | неверный `VPS_APP_DIR` | укажите реальный путь к клону |
+| `git pull --ff-only` падает | на VPS есть локальные изменения в файлах из git | `git status`; аккуратно `git reset --hard origin/master` (затронет только git-файлы, `.env` и `data/` останутся) |
+| `unauthorized` / `denied` при `docker compose pull` | приватный пакет GHCR без токена | сделайте пакет публичным или задайте `GHCR_TOKEN` / `docker login` на VPS |
+| `port is already allocated` | порт 8080 занят | измените `APP_PORT` или остановите старый контейнер |
+| Healthcheck timeout | контейнер не стартовал, мало RAM, ошибка в коде | `docker compose logs --tail=100`, `docker compose ps`, проверьте `free -h` |
+| `no space left on device` | закончилось место | `df -h`, затем `docker system prune -af` (том `./data` не удаляется) |
+| `permission denied` на `docker` | пользователь не в группе `docker` | `usermod -aG docker <user>`, перелогиниться |
+| Образ не найден в GHCR | первый билд ещё не закончился или пакет приватный | дождитесь Build job, проверьте имя пакета |
+| VPS на ARM | образ собран под amd64 | добавьте `platforms: linux/arm64` в `docker/build-push-action` |
 
-SSH-ключ для деплоя:
+#### Ограничения и полезные мелочи
 
-```bash
-ssh-keygen -t ed25519 -C "github-actions-weather" -f ~/.ssh/weather_deploy
-ssh-copy-id -i ~/.ssh/weather_deploy.pub <user>@<IP>
-# содержимое ~/.ssh/weather_deploy (приватный ключ) → секрет VPS_SSH_KEY
-```
-
-После этого любой push в `master` (или ручной запуск workflow) собирает и
-выкатывает новую версию. Первый билд занимает 5–10 минут, последующие —
-быстрее за счёт кэша.
-
-> Если VPS на ARM (например, Ampere), добавьте в шаг
-> `docker/build-push-action` параметр `platforms: linux/arm64`
-> (или `linux/amd64,linux/arm64`, если нужны оба варианта).
-
-**Важно для CI/CD:** на VPS не редактируйте файлы, которые есть в git
-(workflow делает `git pull --ff-only` и упадёт при локальных изменениях).
-Все настройки — только в `.env` и `data/`, они не попадают в git.
+- Клонировать репозиторий на VPS всё равно нужно: там лежат
+  `docker-compose.yml` и `.env`. CI/CD убирает **сборку** на VPS, а не клон.
+- На VPS не редактируйте файлы, которые есть в git: workflow делает
+  `git pull --ff-only` и упадёт при локальных изменениях. Все настройки — в
+  `.env` и `data/`, они не попадают в git.
+- GitHub Actions бесплатны для публичных репозиториев; для приватных расходуется
+  квота минут, а GHCR — квота хранилища и трафика. Обычно это сотни мегабайт
+  и несколько минут на деплой.
+- Если не нужен автодеплой на каждый пуш, уберите блок `push` из
+  `.github/workflows/deploy.yml` — останется только ручной запуск через
+  **Run workflow**.
+- Для ручного подтверждения деплоя создайте environment:
+  **Settings → Environments → New environment** → `production`, добавьте
+  **Required reviewers**, затем в job `deploy` укажите
+  `environment: production`. Workflow будет ждать подтверждения.
 
 ---
 
