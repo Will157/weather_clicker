@@ -1,7 +1,10 @@
 services:
   weather-clicker:
     build: .
-    image: weather-clicker:latest
+    # Локально по умолчанию собирается weather-clicker:latest.
+    # На VPS с CI/CD укажите в .env образ из GHCR, например:
+    # WC_IMAGE=ghcr.io/will157/weather_clicker:latest
+    image: ${WC_IMAGE:-weather-clicker:latest}
     container_name: weather-clicker
     restart: unless-stopped
     ports:

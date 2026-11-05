@@ -96,6 +96,173 @@ Cookies живут долго, но иногда Яндекс их ротиру�
 
 ---
 
+## Деплой на VPS
+
+### Что понадобится
+
+- VPS с Ubuntu 22.04/24.04, **2 ГБ RAM** (минимум 1 ГБ), 10 ГБ диска, x86_64.
+- Docker с плагином Compose.
+- Желательно домен: без HTTPS пароль админки и сессия Яндекса передаются
+  по сети открытым текстом.
+
+### 1. Подготовка сервера
+
+```bash
+ssh root@<IP>
+
+apt update && apt upgrade -y
+curl -fsSL https://get.docker.com | sh
+systemctl enable --now docker
+docker compose version
+```
+
+Если работаете не под root, добавьте пользователя в группу `docker`:
+
+```bash
+usermod -aG docker <user>
+```
+
+Файрвол (вариант без HTTPS):
+
+```bash
+ufw allow OpenSSH
+ufw allow 8080/tcp
+ufw enable
+```
+
+### 2. Запуск вручную (самый простой путь)
+
+Репозиторий клонируется на VPS **один раз**:
+
+```bash
+git clone https://github.com/Will157/weather_clicker.git
+cd weather_clicker
+cp .env.example .env
+nano .env          # задайте ADMIN_PASSWORD
+docker compose up -d --build --wait
+```
+
+Откройте `http://<IP>:8080` и войдите в Яндекс через noVNC. Пароль админки —
+тот, что задали в `.env` (или `cat data/admin-password.txt`).
+
+Обновление после изменений в репозитории:
+
+```bash
+cd weather_clicker
+git pull
+docker compose up -d --build --wait
+```
+
+Этот вариант не требует CI/CD: VPS сам собирает образ (5–10 минут на слабом
+сервере). Если репозиторий приватный — клонируйте по SSH с deploy-ключом.
+
+### 3. HTTPS (настоятельно рекомендуется)
+
+Самый простой вариант — Caddy на хосте. Нужна A-запись домена на IP сервера.
+
+```bash
+apt install -y caddy
+```
+
+`/etc/caddy/Caddyfile`:
+
+```
+weather.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+В `.env` закройте порт наружу:
+
+```
+APP_PORT=127.0.0.1:8080
+```
+
+```bash
+systemctl reload caddy
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw delete allow 8080/tcp
+```
+
+Caddy сам получит сертификат Let's Encrypt. Cookie админки автоматически
+получит флаг `Secure` (сервис смотрит на `X-Forwarded-Proto`).
+
+### 4. CI/CD: push → сборка → деплой на VPS
+
+В репозитории уже есть `.github/workflows/deploy.yml`. Схема:
+
+1. Вы пушите в `master`.
+2. GitHub Actions собирает Docker-образ и публикует его в **GitHub Container
+   Registry**: `ghcr.io/<owner>/<repo>:latest`.
+3. Runner по SSH заходит на VPS, делает `git pull`, `docker compose pull` и
+   перезапускает контейнер.
+4. Деплой считается успешным только после прохождения healthcheck (`--wait`).
+
+Сборка идёт на мощностях GitHub, а не на VPS — серверу не нужно тратить RAM
+и диск на сборку Chromium.
+
+**Однократная подготовка VPS:**
+
+```bash
+git clone https://github.com/Will157/weather_clicker.git /opt/weather_clicker
+# для приватного репозитория — SSH-адрес и deploy key:
+# git clone git@github.com:Will157/weather_clicker.git /opt/weather_clicker
+cd /opt/weather_clicker
+cp .env.example .env
+nano .env
+```
+
+В `.env`:
+
+```
+APP_PORT=8080
+ADMIN_PASSWORD=<надёжный пароль>
+TZ=Europe/Moscow
+WC_IMAGE=ghcr.io/will157/weather_clicker:latest
+```
+
+Если пакет в GHCR приватный, один раз логинимся на VPS (токен с правом
+`read:packages`):
+
+```bash
+echo "<PAT>" | docker login ghcr.io -u Will157 --password-stdin
+```
+
+**Секреты GitHub** (Settings → Secrets and variables → Actions → New
+repository secret):
+
+| Секрет | Обязателен | Значение |
+| --- | --- | --- |
+| `VPS_HOST` | да | IP или домен сервера |
+| `VPS_USER` | да | пользователь SSH (например, `root`) |
+| `VPS_SSH_KEY` | да | приватный ключ ed25519 целиком |
+| `VPS_APP_DIR` | да | путь к репозиторию на VPS, например `/opt/weather_clicker` |
+| `VPS_PORT` | нет | SSH-порт, по умолчанию 22 |
+| `GHCR_TOKEN` | нет | PAT с `read:packages`, если пакет приватный |
+
+SSH-ключ для деплоя:
+
+```bash
+ssh-keygen -t ed25519 -C "github-actions-weather" -f ~/.ssh/weather_deploy
+ssh-copy-id -i ~/.ssh/weather_deploy.pub <user>@<IP>
+# содержимое ~/.ssh/weather_deploy (приватный ключ) → секрет VPS_SSH_KEY
+```
+
+После этого любой push в `master` (или ручной запуск workflow) собирает и
+выкатывает новую версию. Первый билд занимает 5–10 минут, последующие —
+быстрее за счёт кэша.
+
+> Если VPS на ARM (например, Ampere), добавьте в шаг
+> `docker/build-push-action` параметр `platforms: linux/arm64`
+> (или `linux/amd64,linux/arm64`, если нужны оба варианта).
+
+**Важно для CI/CD:** на VPS не редактируйте файлы, которые есть в git
+(workflow делает `git pull --ff-only` и упадёт при локальных изменениях).
+Все настройки — только в `.env` и `data/`, они не попадают в git.
+
+---
+
 ## Настройки
 
 | Параметр | По умолчанию | Описание |
@@ -152,8 +319,10 @@ docker compose logs -f weather-clicker
 # перезапуск
 docker compose restart
 
-# обновление после изменения кода
+# обновление после изменения кода (если CI/CD не настроен)
 docker compose up -d --build
+
+# если настроен CI/CD — просто сделайте git push, VPS обновится сам
 
 # остановка
 docker compose down
