@@ -303,7 +303,7 @@ function currentState() {
         ? {
             active: true,
             startedAt: manager.login.startedAt,
-            vncUrl: '/vnc/vnc.html?autoconnect=1&resize=remote&path=websockify',
+            vncUrl: '/vnc/vnc.html?autoconnect=1&resize=remote&path=vnc/websockify',
           }
         : { active: false },
     },
@@ -382,7 +382,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/login/start' && req.method === 'POST') {
       const result = await manager.startLogin(store.state.settings);
       if (!result.ok) return json(res, 409, result);
-      return json(res, 200, { ...result, vncUrl: '/vnc/vnc.html?autoconnect=1&resize=remote&path=websockify' });
+      return json(res, 200, { ...result, vncUrl: '/vnc/vnc.html?autoconnect=1&resize=remote&path=vnc/websockify' });
     }
 
     if (pathname === '/api/login/finish' && req.method === 'POST') {
@@ -451,9 +451,13 @@ const server = http.createServer(async (req, res) => {
 server.on('upgrade', (req, socket, head) => {
   try {
     const url = new URL(req.url, 'http://localhost');
-    if (!url.pathname.startsWith('/vnc/')) return socket.destroy();
+    const underVnc = url.pathname.startsWith('/vnc/');
+    // noVNC по умолчанию строит wss://host/websockify (без префикса /vnc).
+    // Поддерживаем и такой путь, чтобы работала и страница без ?path=vnc/websockify.
+    const legacyRoot = url.pathname === '/websockify';
+    if (!underVnc && !legacyRoot) return socket.destroy();
     if (!isAuthed(req)) return socket.destroy();
-    req.url = req.url.replace(/^\/vnc/, '');
+    if (underVnc) req.url = req.url.replace(/^\/vnc/, '');
     proxy.ws(req, socket, head);
   } catch {
     socket.destroy();

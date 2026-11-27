@@ -60,6 +60,15 @@ docker compose logs weather-clicker | grep -i "пароль"
 cat ./data/admin-password.txt
 ```
 
+Дальше настоятельно рекомендуется закрыть админку HTTPS — это одна команда,
+доступ к DNS-панели не нужен:
+
+```bash
+sudo bash scripts/setup-https.sh <домен>
+```
+
+Подробности и ручной вариант — в разделе 3.
+
 Чтобы задать свой пароль заранее:
 
 ```bash
@@ -102,8 +111,8 @@ Cookies живут долго, но иногда Яндекс их ротиру�
 
 - VPS с Ubuntu 22.04/24.04, **2 ГБ RAM** (минимум 1 ГБ), 10 ГБ диска, x86_64.
 - Docker с плагином Compose.
-- Желательно домен: без HTTPS пароль админки и сессия Яндекса передаются
-  по сети открытым текстом.
+- Желательно домен — свой или бесплатный поддомен: без HTTPS пароль админки и
+  сессия Яндекса передаются по сети открытым текстом (см. раздел 3).
 
 ### 1. Подготовка сервера
 
@@ -145,6 +154,12 @@ docker compose up -d --build --wait
 Откройте `http://<IP>:8080` и войдите в Яндекс через noVNC. Пароль админки —
 тот, что задали в `.env` (или `cat data/admin-password.txt`).
 
+Сразу после этого можно закрыть админку HTTPS (раздел 3):
+
+```bash
+sudo bash scripts/setup-https.sh weather.example.com
+```
+
 Обновление после изменений в репозитории:
 
 ```bash
@@ -158,35 +173,119 @@ docker compose up -d --build --wait
 
 ### 3. HTTPS (настоятельно рекомендуется)
 
-Самый простой вариант — Caddy на хосте. Нужна A-запись домена на IP сервера.
+Без HTTPS пароль админки и сессия Яндекса передаются по сети открытым текстом.
+Сертификат Let's Encrypt можно получить **без доступа к DNS-панели**: достаточно,
+чтобы домен уже указывал A-записью на ваш сервер, а порты 80/443 были открыты.
+Подойдёт и бесплатный поддомен вроде `68973.koara.live`.
+
+#### Вариант А: скрипт (проще всего)
 
 ```bash
-apt install -y caddy
+cd /opt/weather_clicker            # каталог с docker-compose.yml
+sudo bash scripts/setup-https.sh weather.example.com
 ```
 
-`/etc/caddy/Caddyfile`:
+Скрипт идемпотентен — повторный запуск безопасен. Он:
+
+1. проверяет, что домен резолвится в публичный IP этого сервера;
+2. ставит в `.env` `APP_PORT=127.0.0.1:8080` (порт приложения закрывается
+   снаружи) и перезапускает контейнер;
+3. устанавливает Caddy из официального репозитория, если его ещё нет;
+4. пишет `/etc/caddy/Caddyfile`, сохраняя предыдущий в `Caddyfile.bak`;
+5. открывает 80/443 в ufw (или firewalld) и убирает порт приложения;
+6. ждёт выпуск сертификата и проверяет `https://<домен>/api/health`.
+
+Флаги: `--app-port 8080` (если порт приложения другой), `--yes` (без вопросов,
+для автоматизации).
+
+> Фаервол в панели хостера (security group) скрипт не настраивает — TCP 80 и 443
+> нужно открыть там вручную.
+
+#### Вариант Б: вручную
+
+Caddy в стандартных репозиториях Ubuntu отсутствует, ставим из официального:
+
+```bash
+apt install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  > /etc/apt/sources.list.d/caddy-stable.list
+chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg \
+  /etc/apt/sources.list.d/caddy-stable.list
+apt update && apt install -y caddy
+```
+
+`/etc/caddy/Caddyfile` — замените файл целиком. После `apt install` там лежит
+дефолтный блок `:80 { root * /usr/share/caddy }`, и Caddy даже не пытается
+выпускать сертификат (в логе — `server is listening only on the HTTP port`).
 
 ```
 weather.example.com {
-    reverse_proxy 127.0.0.1:8080
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
 }
 ```
 
-В `.env` закройте порт наружу:
-
-```
-APP_PORT=127.0.0.1:8080
-```
+В `.env` закройте порт приложения наружу и перезапустите контейнер:
 
 ```bash
+sed -i 's/^APP_PORT=.*/APP_PORT=127.0.0.1:8080/' .env
+docker compose up -d
+ss -ltnp | grep 8080        # должно быть 127.0.0.1:8080, а не 0.0.0.0
+```
+
+Проверьте конфиг и примените:
+
+```bash
+caddy fmt --overwrite /etc/caddy/Caddyfile
+caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
+journalctl -u caddy -f      # ждём "certificate obtained successfully"
+```
+
+Файрвол:
+
+```bash
 ufw allow 80/tcp
 ufw allow 443/tcp
 ufw delete allow 8080/tcp
 ```
 
-Caddy сам получит сертификат Let's Encrypt. Cookie админки автоматически
-получит флаг `Secure` (сервис смотрит на `X-Forwarded-Proto`).
+Проверка:
+
+```bash
+curl -I https://weather.example.com
+curl -fsS https://weather.example.com/api/health
+ss -ltnp | grep -E ':(80|443|8080)'
+```
+
+Caddy сам получает и продлевает сертификат, редиректит HTTP на HTTPS и
+проксирует WebSocket noVNC. Cookie админки автоматически получает флаг `Secure`
+(сервис смотрит на `X-Forwarded-Proto`).
+
+#### Если сертификат не выпускается
+
+| В логе Caddy | Причина | Что делать |
+| --- | --- | --- |
+| `server is listening only on the HTTP port` | в Caddyfile остался дефолтный `:80` или адрес записан как `http://…` | заменить Caddyfile, убрать схему и порт из адреса |
+| `connection refused` / `timeout` на `/.well-known/acme-challenge/` | порт 80 не открыт снаружи | открыть 80 в ufw **и** у хостера |
+| `too many certificates already issued for koara.live` | лимит Let's Encrypt на общий бесплатный домен | см. ниже |
+| `no such host` | A-запись не указывает на сервер | исправить DNS |
+| `unauthorized` (TLS-ALPN-01) | 443 занят или не проброшен | освободить 443, проверить фаервол |
+
+`koara.live` — общий бесплатный домен, его нет в Public Suffix List, поэтому
+лимит «50 сертификатов в неделю на домен» делится между всеми его
+пользователями. Если упёрлись в лимит, есть альтернативы:
+
+- свой домен + Cloudflare/DNS-01 (работает даже с закрытым 80-м портом);
+- бесплатный DuckDNS + DNS-01;
+- Cloudflare Tunnel или Tailscale Funnel — HTTPS без открытых портов;
+- короткоживущий сертификат прямо на IP (Let's Encrypt, профиль `shortlived`).
+
+> Если админка нужна только вам, публичный HTTPS не обязателен:
+> Tailscale/WireGuard и закрытые 80/443 безопаснее. Но и в этом случае
+> `APP_PORT` лучше держать на `127.0.0.1`.
 
 ### 4. CI/CD: push → сборка → деплой на VPS
 
@@ -675,7 +774,7 @@ src/
 ├── config.js      # пути, порт, пароль
 └── logger.js      # журнал в память + stdout
 public/            # админка без сборки: HTML + CSS + JS
-scripts/           # локальные тесты
+scripts/           # локальные тесты и setup-https.sh
 ```
 
 ---
