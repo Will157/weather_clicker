@@ -85,30 +85,56 @@ async function createContext(browser, settings = {}, options = {}) {
   return context;
 }
 
-function launchBrowser({ headless = true } = {}) {
-  return chromium.launch({
-    headless,
-    args: headless
-      ? CHROME_ARGS
-      : [
-          ...CHROME_ARGS.filter((arg) => arg !== '--hide-scrollbars'),
-          '--window-size=1280,800',
-          '--window-position=0,0',
-        ],
-  });
+async function launchBrowser({ headless = true, fallbackHeadless = false } = {}) {
+  const args = headless
+    ? CHROME_ARGS
+    : [
+        ...CHROME_ARGS.filter((arg) => arg !== '--hide-scrollbars'),
+        '--window-size=1280,800',
+        '--window-position=0,0',
+      ];
+
+  try {
+    return await chromium.launch({ headless, args });
+  } catch (error) {
+    if (headless || !fallbackHeadless) throw error;
+    log('warn', 'Не удалось запустить видимый Chromium, переключаюсь на headless', {
+      error: error.message,
+    });
+    return chromium.launch({ headless: true, args: CHROME_ARGS });
+  }
+}
+
+function localDisplaySocket(display) {
+  if (!display) return null;
+  const match = /^(?:unix)?:(\d+)(?:\.\d+)?$/.exec(String(display).trim());
+  if (!match) return null;
+  return `/tmp/.X11-unix/X${match[1]}`;
 }
 
 /**
- * В Docker всегда есть виртуальный экран (DISPLAY=:99), поэтому проверки
- * идут в обычном «видимом» Chromium — так меньше шансов поймать капчу.
- * Локально без DISPLAY используется headless. Можно переопределить
- * переменной BROWSER_HEADLESS=1|0.
+ * Реально ли доступен X-сервер. В контейнере DISPLAY=:99 задан всегда,
+ * но если Xvfb не запустился или упал, видимый Chromium падает с
+ * "Missing X server or $DISPLAY". Для локального display проверяем сокет.
+ */
+function hasDisplay() {
+  const display = process.env.DISPLAY;
+  if (!display) return false;
+  const socket = localDisplaySocket(display);
+  if (!socket) return true;
+  return fs.existsSync(socket);
+}
+
+/**
+ * В Docker проверки идут в обычном «видимом» Chromium на виртуальном экране
+ * (DISPLAY=:99) — так меньше шансов поймать капчу. Если X-сервера нет,
+ * используется headless. Можно переопределить переменной BROWSER_HEADLESS=1|0.
  */
 function useHeadless() {
   const forced = String(process.env.BROWSER_HEADLESS || '').toLowerCase();
   if (forced === '1' || forced === 'true') return true;
   if (forced === '0' || forced === 'false') return false;
-  return !process.env.DISPLAY;
+  return !hasDisplay();
 }
 
 /**
@@ -335,7 +361,7 @@ async function runCheck(settings = {}) {
   let context = null;
 
   try {
-    browser = await launchBrowser({ headless: useHeadless() });
+    browser = await launchBrowser({ headless: useHeadless(), fallbackHeadless: true });
     context = await createContext(browser, settings);
     const page = await context.newPage();
 
@@ -491,5 +517,7 @@ module.exports = {
   buildPogodaUrl,
   createContext,
   launchBrowser,
+  hasDisplay,
+  useHeadless,
   delay,
 };
